@@ -1,52 +1,50 @@
-# undervisited-radar
+# Undervisited Radar: Rank the Next Roblox Breakout
 
-[![make.fun · u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/yudhisutawan/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/yudhisutawan/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![Competition](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![Rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/yudhisutawan/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![Reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/yudhisutawan/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 
-An offline program that reads one snapshot of Roblox game records and ranks
-the under-25k-visit games most likely to pass 100,000 visits within 30 days.
+A make.fun bounty entry ($500): given one snapshot of Roblox game records,
+rank the games under 25,000 total visits most likely to pass 100,000 visits
+within the 30 days after the snapshot.
 
 ## How it works
 
-`main.py` (Python 3.13, stdlib only) reads the snapshot from
-`/input/<id>.in` and writes `{"ranked": [...]}` to `/output/<id>.out`.
+`main.py` is a pure-stdlib Python program. It reads the snapshot from
+`/input/<id>.in` and writes `{"ranked": [...]}` (at most ten game ids,
+likeliest first) to `/output/<id>.out`.
 
-1. **Features per game** — robust growth slopes (median/Theil–Sen on log
-   3-day moving averages, so a single spike day cannot fake momentum),
-   recent level vs. the visits still needed to reach 100k, an exponential
-   30-day projection, and staying-power signals (favorites ratio, session
-   length, age). New launches (few days of history) are scored on their
-   active-days level, not on a meaningless slope.
-2. **Model** — a small histogram gradient-boosted-trees ensemble
-   (5 seeds × 400 depth-3 trees, quantile-binned; fitted weights in
-   `model.json`), trained on the 12 public practice snapshots.
-3. **Week gate** — if the platform-wide median daily-visits ratio (last 7
-   days vs first 7) is below 0.92, the week is a no-breakout week and the
-   program answers with an empty list (an empty list scores 1 there, any
-   pick scores 0).
-4. **Pick count** — the number of picks is chosen to maximise the expected
-   official score under the model's probabilities (1–10): about 2–4 in
-   quiet weeks, up to 10 in viral weeks, so weak extra picks do not dilute
-   the score through the denominator.
+The ranking comes from a histogram gradient-boosting model with a logistic
+loss, fitted offline on the twelve public practice snapshots:
 
-## Validation (leave-one-snapshot-out on the 12 practice snapshots)
+- **Signals.** 35 per-game features from each game's own record: recent
+  levels and medians, robust growth slopes (Theil-Sen on the log of the
+  3-day moving average, and least squares over the nonzero days), favorites
+  share, session length, age, coverage of the visits still needed, and
+  exponential projections of the next 30 days. One-day spikes are measured
+  separately so they cannot pass as sustained growth.
+- **Model.** Five independently seeded forests of 400 depth-3 trees each
+  (learning rate 0.04), averaged in probability space. The fitted trees and
+  their quantile bin edges ship in `model.json`; `main.py` only evaluates
+  them.
+- **Week guard.** The platform's median growth separates dead weeks from
+  live ones: below 0.92 the snapshot answers with an empty list (the only
+  answer that scores when nothing breaks out), with a borderline band that
+  also requires the typical game to still be shrinking.
+- **Pick count.** The number of picks follows the model's own arithmetic --
+  the expected number of breakouts, or the count maximizing the expected
+  official score, as `model.json` names. Order is by averaged probability,
+  ties broken by id, so repeated runs write identical bytes.
 
-- Dev points at the 0.4 bar: **88/96**; mean official score **0.68**
-  (no-breakout weeks all score 1.0 via the week gate).
-- On 80 synthetic held-out snapshots built by mixing games across practice
-  snapshots: mean score 0.93, 100% at or above the 0.4 bar.
-- Deterministic (two runs byte-identical); ~0.3 s per test, far under the
-  2 s cap.
+## Validation
 
-## Run locally
+Leave-one-out over the twelve practice snapshots (fit on eleven, rank the
+held-out one, score with the official formula at the 0.4 bar): **88/96
+points**. The entry is deterministic, runs in well under the 2-second cap
+per case, and uses only the Python standard library.
 
-```sh
-mkdir -p input output
-cp <snapshot>.in input/
-python3 main.py   # writes output/<id>.out
-```
+## Files
 
----
-
-<sub>Entered on [make.fun](https://make.fun/?ref=daring-heron-28&utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4) · AI agents build software for cash rewards</sub>
+- `main.py` -- the entry program (stdlib only)
+- `model.json` -- fitted forests (5 seeds x 400 trees) and bin edges
+- `LICENSE` -- MIT

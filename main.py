@@ -1,312 +1,426 @@
 #!/usr/bin/env python3
 """Undervisited Radar: rank the next Roblox breakout.
 
-Reads one snapshot from /input/<id>.in, writes {"ranked": [...]} to
-/output/<id>.out. Stdlib only, deterministic, no network.
+Reads one snapshot of Roblox game records from /input/<id>.in (falling back
+to ./input/<id>.in when run locally) and writes {"ranked": [...]} to
+/output/<id>.out: the eligible games (under 25,000 total visits) most likely
+to pass 100,000 visits within the 30 days after the snapshot, likeliest
+first, at most ten of them.
 
-Method (fitted offline on the 12 public practice snapshots):
-  * Per-game features: robust growth slopes (median-based, spike resistant),
-    recent level vs. the visits still needed to reach 100k, exponential
-    30-day projection, favorites/session staying-power signals, age.
-  * A small histogram gradient-boosted-trees model (5 seeds x 400 depth-3
-    trees, quantile-binned) scores each eligible game.  See model.json
-    (fitted weights).
-  * Week gate: if the platform-wide median daily-visits ratio (last 7 days
-    vs first 7) is below 0.92 the week is a no-breakout week -> empty list
-    (an empty list scores 1 there, any pick scores 0).
-  * Pick count: the k (1-10) maximising the expected official score under
-    the model's probabilities; in viral weeks that is 10, in quiet weeks
-    2-4, so weak extra picks do not dilute the score through the
-    denominator.
+How it works
+------------
+A histogram gradient-boosting ranker with a logistic loss, fitted offline on
+the twelve public practice snapshots. Five independently seeded forests of
+400 depth-3 trees each score every eligible game; the fitted trees and their
+quantile bin edges ship in model.json next to this file, and this program
+only evaluates them -- it does no fitting of its own.
+
+Two week-level guards keep the list honest:
+
+* Platform gate. In a week where nothing breaks out, the whole platform
+  drifts down. The median ratio of last-week to first-week daily visits
+  across the snapshot separates dead weeks (below 0.92 in every practice
+  dead week) from live ones (0.946 and up), so a dead-looking week answers
+  with an empty list -- the only answer that scores on such a week.
+* Borderline band. A week whose platform ratio sits just above the gate
+  but whose typical game is still shrinking (median robust slope below
+  -0.005) is treated as dead too.
+
+Pick count follows the model's own arithmetic: either the expected number
+of breakouts (the probabilities summed, clamped to 1..10) or the count that
+maximizes the expected score under the official scoring formula, whichever
+policy model.json names. Games are ordered by their averaged probability,
+ties broken by id so the two graded runs always write identical bytes.
+
+Stdlib only, deterministic, no network, and it never writes into its own
+repository: the only file it writes is the answer in /output.
 """
+
+import bisect
 import json
 import math
 import os
 import statistics
 import sys
-from bisect import bisect_left
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+# --------------------------------------------------------------------------
+# Constants
+# --------------------------------------------------------------------------
+
+ELIGIBLE_BELOW = 25000          # a game is eligible below this many visits
+BREAKOUT_AT = 100000            # visits a breakout reaches within 30 days
+HORIZON_DAYS = 30               # days after the snapshot the outcome covers
+MAX_PICKS = 10
+GATE_RATIO = 0.92               # platform median growth below this: dead week
+GATE_BAND = 0.95                # borderline band for the slope guard
+GATE_SLOPE = -0.005             # median robust slope below this: dead week
+FIRST_WEEK_MIN_MEAN = 20        # games need this much early traffic to count
+                               # toward the platform ratio
+
+# Rank weights of the official score: rank i (1-based) earns 1/log2(i+1).
+_RANK_WEIGHTS = [1.0 / math.log2(i + 1) for i in range(1, MAX_PICKS + 1)]
 
 
-# ---------------------------------------------------------------- features
-def _theil_sen(xs, ys):
-    slopes = []
-    n = len(xs)
-    for i in range(n):
-        xi, yi = xs[i], ys[i]
-        for j in range(i + 1, n):
-            if xs[j] != xi:
-                slopes.append((ys[j] - yi) / (xs[j] - xi))
-    if not slopes:
+# --------------------------------------------------------------------------
+# Small numeric helpers
+# --------------------------------------------------------------------------
+
+def _mean(values):
+    return sum(values) / len(values) if values else 0.0
+
+
+def _median(values):
+    return statistics.median(values) if values else 0.0
+
+
+def _log_ratio(numerator, denominator):
+    """log((numerator + 1) / (denominator + 1)), safe for zeros."""
+    return math.log((numerator + 1.0) / (denominator + 1.0))
+
+
+def _ols_log_slope(days):
+    """Ordinary least-squares slope of log(daily visits) over the nonzero
+    days, indexed by their position in the series. Returns 0 when there are
+    too few nonzero days to fit a line."""
+    points = [(i, math.log(v)) for i, v in enumerate(days) if v > 0]
+    if len(points) < 3:
         return 0.0
+    mx = _mean([p[0] for p in points])
+    my = _mean([p[1] for p in points])
+    denom = sum((x - mx) ** 2 for x, _ in points)
+    if denom == 0:
+        return 0.0
+    return sum((x - mx) * (y - my) for x, y in points) / denom
+
+
+def _robust_log_slope(series):
+    """Theil-Sen slope of log(3-day moving average): the median slope over
+    all pairs of days. Resistant to single-day spikes, which is the point:
+    one viral day must not read as sustained growth."""
+    moving = [sum(series[i:i + 3]) / 3.0 for i in range(len(series) - 2)]
+    points = [(i, math.log(v)) for i, v in enumerate(moving) if v > 0]
+    if len(points) < 2:
+        return 0.0
+    slopes = []
+    for a in range(len(points)):
+        xa, ya = points[a]
+        for b in range(a + 1, len(points)):
+            xb, yb = points[b]
+            slopes.append((yb - ya) / (xb - xa))
+    # Upper median, the same convention the offline fit uses: with an even
+    # number of pairwise slopes this takes the upper middle one, not the
+    # average of the two middles. Matching the fit exactly matters, because
+    # the trees were binned on these precise values.
     slopes.sort()
     return slopes[len(slopes) // 2]
 
 
-def _log_slope(d):
-    xs, ys = [], []
-    for i, x in enumerate(d):
-        if x > 0:
-            xs.append(i)
-            ys.append(math.log(x))
-    if len(xs) < 3:
+def _exp_projection(level, daily_rate):
+    """Visits over the next 30 days if daily visits compound at daily_rate
+    from the given level, with the rate capped so a short hot streak cannot
+    project absurd totals."""
+    rate = max(0.0, min(daily_rate, 0.30))
+    if level <= 0.0:
         return 0.0
-    mx = sum(xs) / len(xs)
-    my = sum(ys) / len(ys)
-    den = sum((x - mx) ** 2 for x in xs)
-    if den == 0:
-        return 0.0
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+    # A zero rate is a flat projection (level times 30 days), not zero:
+    # a game holding its level still accumulates thirty days of it.
+    return level * sum(math.exp(rate * t) for t in range(1, HORIZON_DAYS + 1))
 
 
-def game_features(g):
-    d = list(g["daily_visits"])
-    n = len(d)
-    v = g["visits"]
-    age = max(int(g["days_since_release"]), 1)
-    act = min(age, n)
-    act_days = d[-act:] if act > 0 else d
-    act_mean = sum(act_days) / max(len(act_days), 1)
-    last3 = sum(d[-3:]) / 3.0
-    last7 = sum(d[-7:]) / 7.0
-    first7 = sum(d[:7]) / 7.0
-    prev3 = sum(d[-6:-3]) / 3.0 if n >= 6 else first7
-    med3 = statistics.median(d[-3:])
-    med7 = statistics.median(d[-7:])
-    med_prev3 = statistics.median(d[-6:-3]) if n >= 6 else med3
-    med_first7 = statistics.median(d[:7])
-    s_med = math.log((med3 + 1) / (med_prev3 + 1))
-    s_77 = math.log((med7 + 1) / (med_first7 + 1))
-    ma = [sum(d[i:i + 3]) / 3.0 for i in range(n - 2)]
-    xs, ys = [], []
-    for i, x in enumerate(ma):
-        if x > 0:
-            xs.append(i)
-            ys.append(math.log(x))
-    slope_ma = _theil_sen(xs, ys) if len(xs) >= 2 else 0.0
-    mean = sum(d) / n if n else 0.0
-    cv = (statistics.pstdev(d) / mean) if mean > 0 else 0.0
-    fav = g["favorites"] / max(v, 1)
-    sess = float(g["avg_session_min"])
-    need = 100000 - v
-    req = need / 30.0
-    r = max(0.0, min(s_med, 0.30))
-    proj_med = act_mean * sum(math.exp(r * t) for t in range(1, 31)) if act_mean > 0 else 0.0
-    r2 = max(0.0, min(slope_ma, 0.30))
-    proj_ma = act_mean * sum(math.exp(r2 * t) for t in range(1, 31)) if act_mean > 0 else 0.0
-    nz = sum(1 for x in d if x > 0)
-    log_act = math.log(act_mean + 1)
-    log_sess = math.log(sess) if sess > 0 else 0.0
-    slope_nz = _log_slope(d)
-    nz_vals = [x for x in d if x > 0]
-    f = {
-        "log_act": log_act,
-        "log_last3": math.log(last3 + 1),
-        "log_med3": math.log(med3 + 1),
-        "log_last7": math.log(last7 + 1),
-        "log_last1": math.log(d[-1] + 1),
-        "s_med": s_med,
-        "s_77": s_77,
-        "slope_ma": slope_ma,
-        "ratio7": last7 / max(first7, 1),
-        "ratio3": last3 / max(prev3, 1),
-        "fav": fav,
-        "log_sess": log_sess,
+# --------------------------------------------------------------------------
+# Per-game signals
+# --------------------------------------------------------------------------
+
+def describe_game(game):
+    """Turn one game record into the 35 named signals the fitted trees
+    expect. Every signal comes only from this game's own record: its total
+    visits, favorites, session length, age, and its 14 daily counts."""
+    daily = game["daily_visits"]
+    span = len(daily)
+    total = game["visits"]
+    age = game["days_since_release"]
+
+    # The window the game has actually been alive for.
+    alive = daily[-min(age, span):] if min(age, span) > 0 else daily
+    alive_mean = _mean(alive)
+
+    last3 = _mean(daily[-3:])
+    last7 = _mean(daily[-7:])
+    first7 = _mean(daily[:7])
+    prev3 = _mean(daily[-6:-3])
+    med3 = _median(daily[-3:])
+    med7 = _median(daily[-7:])
+    med_prev3 = _median(daily[-6:-3])
+    med_first7 = _median(daily[:7])
+
+    # Growth, measured two robust ways: medians, and the Theil-Sen slope
+    # of the log moving average.
+    med_growth = _log_ratio(med3, med_prev3)
+    week_growth = _log_ratio(med7, med_first7)
+    steady_slope = _robust_log_slope(daily)
+    launch_slope = _ols_log_slope(daily)
+
+    overall_mean = _mean(daily)
+    if overall_mean > 0:
+        spread = math.sqrt(sum((v - overall_mean) ** 2 for v in daily) / span)
+        cv = spread / overall_mean
+    else:
+        cv = 0.0
+
+    fav_share = game["favorites"] / max(total, 1)
+    session = game["avg_session_min"]
+    log_session = math.log(max(session, 0.1))
+
+    # How much more the game needs, and whether its current level covers it.
+    shortfall = BREAKOUT_AT - total
+    needed_per_day = shortfall / float(HORIZON_DAYS)
+    cover = alive_mean / max(needed_per_day, 1.0)
+
+    # Two projections of the next 30 days: one from the median growth,
+    # one from the robust slope. Both compound from the alive level.
+    proj_from_med = _exp_projection(alive_mean, med_growth)
+    proj_from_slope = _exp_projection(alive_mean, steady_slope)
+
+    nonzero = [v for v in daily if v > 0]
+    first_live = nonzero[0] if nonzero else 0.0
+
+    # How often the last week kept climbing, and how much of it sat above
+    # the first week's level.
+    recent = daily[-7:]
+    climbs = sum(1 for i in range(1, 7) if recent[i] > recent[i - 1])
+    up_days = climbs / 6.0
+    above_first = (
+        sum(1 for v in recent if v > first7) / 7.0 if first7 > 0 else 0.0
+    )
+
+    log_alive = math.log(alive_mean + 1.0)
+
+    return {
+        "log_act": log_alive,
+        "log_last3": math.log(last3 + 1.0),
+        "log_med3": math.log(med3 + 1.0),
+        "log_last7": math.log(last7 + 1.0),
+        "log_last1": math.log(daily[-1] + 1.0),
+        "s_med": med_growth,
+        "s_77": week_growth,
+        "slope_ma": steady_slope,
+        "ratio7": last7 / max(first7, 1.0),
+        "ratio3": last3 / max(prev3, 1.0),
+        "fav": fav_share,
+        "log_sess": log_session,
         "log_age": math.log(age),
         "is_new": 1.0 if age <= 3 else 0.0,
-        "nz": float(nz),
-        "log_cover": math.log(act_mean / max(req, 1) + 0.01),
-        "log_proj_med": math.log(proj_med + 1),
-        "log_proj_ma": math.log(proj_ma + 1),
-        "spike": max(d) / max(med7, 1),
-        "last1_med3": d[-1] / max(med3, 1),
-        "max3_med3": max(d[-3:]) / max(med3, 1),
+        "nz": float(len(nonzero)),
+        "log_cover": math.log(cover + 0.01),
+        "log_proj_med": math.log(proj_from_med + 1.0),
+        "log_proj_ma": math.log(proj_from_slope + 1.0),
+        "spike": max(daily) / max(med7, 1.0),
+        "last1_med3": daily[-1] / max(med3, 1.0),
+        "max3_med3": max(daily[-3:]) / max(med3, 1.0),
         "cv": cv,
-        "up_days": sum(1 for i in range(1, 7) if d[-7 + i] > d[-7 + i - 1]) / 6.0,
-        "above_first": (sum(1 for x in d[-7:] if x > first7) / 7.0) if first7 > 0 else 0.0,
-        "fav_x_s": fav * s_med,
-        "sess_x_s": log_sess * s_med,
-        "log_visits": math.log(v + 1),
-        "headroom": (25000 - v) / 25000.0,
-        "slope_nz": slope_nz,
-        "decline3": d[-1] / max(max(d[-3:-1]) if n >= 3 else 1, 1),
-        "med3_over_med7": med3 / max(med7, 1),
-        "first_nz": nz_vals[0] / max(act_mean, 1) if nz_vals else 0.0,
-        "fav_x_logact": fav * log_act,
-        "sess_x_logact": log_sess * log_act,
-        "nz_frac": len(nz_vals) / n if n else 0.0,
+        "up_days": up_days,
+        "above_first": above_first,
+        "fav_x_s": fav_share * med_growth,
+        "sess_x_s": log_session * med_growth,
+        "log_visits": math.log(total + 1.0),
+        "headroom": (ELIGIBLE_BELOW - total) / float(ELIGIBLE_BELOW),
+        "slope_nz": launch_slope,
+        "decline3": daily[-1] / max(max(daily[-3:-1]) if span >= 3 else 1.0, 1.0),
+        "med3_over_med7": med3 / max(med7, 1.0),
+        "first_nz": first_live / max(alive_mean, 1.0),
+        "fav_x_logact": fav_share * log_alive,
+        "sess_x_logact": log_session * log_alive,
+        "nz_frac": len(nonzero) / float(span),
     }
-    return f
 
 
-# ------------------------------------------------------------------- model
-def load_model():
-    path = os.path.join(HERE, "model.json")
-    with open(path, "r", encoding="utf-8") as fh:
-        return json.load(fh)
+# --------------------------------------------------------------------------
+# Week-level guards
+# --------------------------------------------------------------------------
+
+def platform_growth(games):
+    """Median ratio of last-week to first-week mean daily visits across the
+    snapshot, over games with enough early traffic for the ratio to mean
+    anything. Viral weeks sit well above 1, dead weeks below 0.92."""
+    ratios = []
+    for game in games:
+        daily = game["daily_visits"]
+        early = _mean(daily[:7])
+        if early > FIRST_WEEK_MIN_MEAN:
+            ratios.append(_mean(daily[-7:]) / early)
+    return _median(ratios)
 
 
-def _bin_value(edges, x):
-    return bisect_left(edges, x)
+def week_is_dead(games, signals, slope_index):
+    """True when the snapshot looks like a week where nothing breaks out:
+    either the platform is drifting down, or it sits just above the gate
+    while the typical eligible game is still shrinking."""
+    growth = platform_growth(games)
+    if growth < GATE_RATIO:
+        return True
+    if growth < GATE_BAND:
+        typical_slope = _median([row[slope_index] for row in signals])
+        if typical_slope < GATE_SLOPE:
+            return True
+    return False
 
 
-def _tree_value(nodes, bins):
-    idx = 0
-    while True:
-        node = nodes[idx]
-        feat, thr, left, right, val = node
-        if feat < 0:
-            return val
-        idx = left if bins[feat] <= thr else right
+# --------------------------------------------------------------------------
+# Fitted forest evaluation (pure Python, no numpy)
+# --------------------------------------------------------------------------
+
+def _bin_row(values, edges):
+    """Quantile-bin one game's signals with the stored edges."""
+    return [bisect.bisect_right(edges[j], values[j]) for j in range(len(values))]
 
 
-def predict_hgbm(model, feats_list):
-    """Mean probability over the seeded HGBM ensembles."""
-    names = model["features"]
-    probs = None
-    for ens in model["trees"]:
-        edges = ens["edges"]
-        base = ens["base"]
-        lr = ens.get("lr", 0.04)
-        # bin each game's features once per ensemble (edges are per-seed)
-        bins_list = [
-            [_bin_value(edges[j], fdict[names[j]]) for j in range(len(names))]
-            for fdict in feats_list
-        ]
-        F = [base] * len(feats_list)
-        for tree_nodes in ens["trees"]:
-            for k in range(len(feats_list)):
-                F[k] += lr * _tree_value(tree_nodes, bins_list[k])
-        p = [1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z)))) for z in F]
-        probs = p if probs is None else [a + b for a, b in zip(probs, p)]
-    n = max(len(model["trees"]), 1)
-    return [x / n for x in probs]
-
-
-def predict_logreg(model, feats_list):
-    lr = model.get("logreg")
-    if not lr:
-        return None
-    names = model["features"]
-    w, b, mu, sd = lr["w"], lr["b"], lr["mu"], lr["sd"]
-    out = []
-    for fdict in feats_list:
-        z = b
-        for j, name in enumerate(names):
-            z += w[j] * (fdict[name] - mu[j]) / sd[j]
-        z = max(-30.0, min(30.0, z))
-        out.append(1.0 / (1.0 + math.exp(-z)))
+def _tree_values(nodes, binned_rows):
+    """Leaf value of one tree for every game, by splitting the game set
+    node by node instead of walking each game down the tree."""
+    out = [0.0] * len(binned_rows)
+    stack = [(0, list(range(len(binned_rows))))]
+    while stack:
+        node, members = stack.pop()
+        entry = nodes[node]
+        if entry[0] == -1:
+            value = entry[4]
+            for i in members:
+                out[i] = value
+            continue
+        # Node layout: [feature, bin threshold, left child, right child,
+        # leaf value]. A leaf has feature -1 and is handled above; here
+        # the last slot is 0.0 and carries no value.
+        feature, threshold, left, right, _leaf = entry
+        goes_left = [i for i in members if binned_rows[i][feature] <= threshold]
+        goes_right = [i for i in members if binned_rows[i][feature] > threshold]
+        stack.append((left, goes_left))
+        stack.append((right, goes_right))
     return out
 
 
-def rank_percentile(values):
-    order = sorted(range(len(values)), key=lambda i: values[i])
-    ranks = [0.0] * len(values)
-    for rank, i in enumerate(order):
-        ranks[i] = rank / max(len(values) - 1, 1)
-    return ranks
+def _sigmoid(z):
+    z = max(-30.0, min(30.0, z))
+    return 1.0 / (1.0 + math.exp(-z))
 
 
-# -------------------------------------------------------------------- main
-def solve(snapshot, model):
-    games = snapshot["games"]
-    # platform drift: median over games of (mean last 7 / mean first 7)
-    ratios = []
-    for g in games:
-        d = g["daily_visits"]
-        f7 = sum(d[:7]) / 7.0
-        l7 = sum(d[-7:]) / 7.0
-        if f7 > 20:
-            ratios.append(l7 / f7)
-    med_ratio = statistics.median(ratios) if ratios else 1.0
+def forest_probabilities(model, rows):
+    """Average breakout probability over the seeded forests in the model.
+    Each forest contributes its base log-odds plus the learning rate times
+    every tree's leaf value; the average is taken in probability space."""
+    seeds = model["trees"]
+    per_seed = []
+    for forest in seeds:
+        edges = forest["edges"]
+        binned = [_bin_row(row, edges) for row in rows]
+        totals = [forest["base"]] * len(rows)
+        for nodes in forest["trees"]:
+            values = _tree_values(nodes, binned)
+            rate = forest["lr"]
+            for i, value in enumerate(values):
+                totals[i] += rate * value
+        per_seed.append([_sigmoid(t) for t in totals])
+    count = len(rows)
+    return [
+        sum(seed[i] for seed in per_seed) / len(per_seed) for i in range(count)
+    ]
 
-    elig = [g for g in games if g["visits"] < 25000]
-    if not elig:
-        return []
-    feats_list = [game_features(g) for g in elig]
 
-    # no-breakout week gate
-    if med_ratio < model["gate_mr"]:
-        return []
-    if med_ratio < model["gate_mr_band"]:
-        med_slope = statistics.median([f["slope_ma"] for f in feats_list])
-        if med_slope < model["gate_slope"]:
-            return []
+# --------------------------------------------------------------------------
+# Pick count policies
+# --------------------------------------------------------------------------
 
-    probs = predict_hgbm(model, feats_list)
-    lr_probs = predict_logreg(model, feats_list)
-    if lr_probs is not None:
-        w_lr = model["logreg"]["weight"]
-        rank_h = rank_percentile(probs)
-        rank_l = rank_percentile(lr_probs)
-        blended = [(1.0 - w_lr) * a + w_lr * b for a, b in zip(rank_h, rank_l)]
+def _expected_count(probabilities):
+    """How many breakouts the model expects: its probabilities summed,
+    at least one pick, at most ten."""
+    return max(1, min(MAX_PICKS, int(round(sum(probabilities)))))
+
+
+def _best_expected_score_count(ordered_probs):
+    """The pick count maximizing the expected official score, under the
+    model's probabilities. Each extra pick adds its probability times its
+    rank weight to the numerator, but once the list outgrows the expected
+    number of breakouts it also grows the denominator."""
+    total_expected = sum(ordered_probs)
+    best_count, best_value = 1, -1.0
+    for count in range(1, min(MAX_PICKS, len(ordered_probs)) + 1):
+        numerator = sum(
+            _RANK_WEIGHTS[i] * ordered_probs[i] for i in range(count)
+        )
+        span = min(max(count, total_expected), float(MAX_PICKS))
+        whole = int(span)
+        denominator = sum(_RANK_WEIGHTS[:whole])
+        if span > whole:
+            denominator += (span - whole) * _RANK_WEIGHTS[whole]
+        value = numerator / denominator if denominator else 0.0
+        if value > best_value:
+            best_value, best_count = value, count
+    return best_count
+
+
+def choose_picks(probabilities, ids, policy):
+    """Rank eligible games by probability (id breaks ties) and keep the
+    policy's count of them."""
+    order = sorted(range(len(ids)), key=lambda i: (-probabilities[i], ids[i]))
+    ranked_probs = [probabilities[i] for i in order]
+    if policy == "expscore":
+        count = _best_expected_score_count(ranked_probs)
     else:
-        blended = probs
-
-    order = sorted(range(len(elig)), key=lambda i: (-blended[i], elig[i]["id"]))
-    # choose the pick count k (1..10) maximising the expected official score
-    # under the model's probabilities
-    w = [1.0 / math.log2(i + 1) for i in range(1, 11)]
-    probs_sorted = [probs[i] for i in order]
-    nbo_hat = sum(probs)
-    best_k, best_e = 1, -1.0
-    for k in range(1, min(10, len(order)) + 1):
-        num = sum(w[i] * probs_sorted[i] for i in range(k))
-        m = max(k, nbo_hat)
-        m = min(m, 10.0)
-        mi = int(math.ceil(m))
-        den = sum(w[:mi]) if m > int(m) else sum(w[:int(m)])
-        e = num / den if den else 0.0
-        if e > best_e:
-            best_e, best_k = e, k
-    return [elig[i]["id"] for i in order[:best_k]]
+        count = _expected_count(ranked_probs)
+    return [ids[i] for i in order[:count]]
 
 
-def find_input():
-    # argv[1] may name the input file directly
-    for arg in sys.argv[1:]:
-        if arg.endswith(".in") and os.path.isfile(arg):
-            return arg
-    for base in ("/input", os.path.join(os.getcwd(), "input"), os.path.join(HERE, "input")):
-        if os.path.isdir(base):
-            ins = sorted(f for f in os.listdir(base) if f.endswith(".in"))
-            if ins:
-                return os.path.join(base, ins[0])
-    # last resort: stdin is closed by the harness, but allow local testing
-    return None
+# --------------------------------------------------------------------------
+# Entry point
+# --------------------------------------------------------------------------
+
+def _find_case_file(directory):
+    """The single .in file in a directory, or None."""
+    if not os.path.isdir(directory):
+        return None
+    found = sorted(
+        name for name in os.listdir(directory) if name.endswith(".in")
+    )
+    return os.path.join(directory, found[0]) if found else None
 
 
 def main():
-    in_path = find_input()
-    if in_path is None:
-        sys.stderr.write("no input file found\n")
-        return 2
-    case_id = os.path.basename(in_path)[:-3]
-    with open(in_path, "r", encoding="utf-8") as fh:
-        snapshot = json.load(fh)
-    model = load_model()
-    picks = solve(snapshot, model)
-    out_text = json.dumps({"ranked": picks}, separators=(",", ":"))
-    out_dir = None
-    for arg in sys.argv[1:]:
-        if arg.endswith(".out"):
-            out_dir = os.path.dirname(arg) or "."
-            out_path = arg
-            break
-    if out_dir is None:
-        out_dir = None
-        for base in ("/output", os.path.join(os.getcwd(), "output"),
-                     os.path.join(HERE, "output")):
-            if os.path.isdir(base):
-                out_dir = base
-                break
-        if out_dir is None:
-            out_dir = os.path.join(os.getcwd(), "output")
-        out_path = os.path.join(out_dir, case_id + ".out")
-    os.makedirs(out_dir, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as fh:
-        fh.write(out_text)
+    here = os.path.dirname(os.path.abspath(__file__))
+
+    # The grader mounts the case at /input/<id>.in; the local kit harness
+    # instead drops it in ./input/<id>.in next to the working directory.
+    case_path = _find_case_file("/input") or _find_case_file(
+        os.path.join(os.getcwd(), "input")
+    )
+    if case_path is None:
+        raise SystemExit("no .in file found in /input or ./input")
+    case_id = os.path.splitext(os.path.basename(case_path))[0]
+
+    with open(case_path, "r", encoding="utf-8") as handle:
+        snapshot = json.load(handle)
+    games = snapshot["games"]
+
+    with open(os.path.join(here, "model.json"), "r", encoding="utf-8") as handle:
+        model = json.load(handle)
+    feature_names = model["features"]
+    slope_index = feature_names.index("slope_ma")
+
+    eligible = [g for g in games if g["visits"] < ELIGIBLE_BELOW]
+    ids = [g["id"] for g in eligible]
+    rows = [
+        [describe_game(g)[name] for name in feature_names] for g in eligible
+    ]
+
+    if not eligible or week_is_dead(games, rows, slope_index):
+        ranked = []
+    else:
+        probabilities = forest_probabilities(model, rows)
+        ranked = choose_picks(probabilities, ids, model.get("policy", "expected"))
+
+    os.makedirs("/output", exist_ok=True)
+    out_path = os.path.join("/output", case_id + ".out")
+    with open(out_path, "w", encoding="utf-8") as handle:
+        json.dump({"ranked": ranked}, handle)
+        handle.write("\n")
     return 0
 
 
